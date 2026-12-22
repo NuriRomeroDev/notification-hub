@@ -2,7 +2,9 @@
 
 Microservicio que recibe eventos en un solo endpoint y los envía por Slack, email, SMS u otros canales. Así, los servicios internos no tienen que integrarse con cada proveedor.
 
-Está hecho con Python 3.14, FastAPI y MySQL 8.4. El diseño, sus razones y el contrato completo están en el [Tech Spec](docs/TECH_SPEC.md) ([PDF](docs/TECH_SPEC.pdf)), que también indica [dónde se cumple cada punto del reto](docs/TECH_SPEC.md#cumplimiento-del-reto).
+Está hecho con Python 3.14, FastAPI y MySQL 8.4. El diseño, sus razones y el contrato completo están en el [Tech Spec](docs/TECH_SPEC.md) ([PDF](docs/TECH_SPEC.pdf)), que también indica [dónde se cumple cada punto del reto](docs/TECH_SPEC.md#guía-de-lectura).
+
+**Contenido:** [Cómo funciona](#cómo-funciona) · [Ejecutar](#ejecutar) · [Usar la API](#usar-la-api) · [Probar un fallo](#probar-un-fallo) · [Pruebas](#pruebas) · [Agregar un canal](#agregar-un-canal) · [Agregar un evento](#agregar-un-evento) · [Configuración](#configuración) · [Estructura](#estructura) · [Rendimiento](#rendimiento) · [Límites](#límites)
 
 ## Cómo funciona
 
@@ -250,7 +252,7 @@ schema.sql         tablas
 compose.yaml       servicios para ejecutar en local
 ```
 
-`tests/unit/test_architecture.py` comprueba que las dependencias apunten hacia `domain`. El porqué está en el Tech Spec: [la arquitectura](docs/TECH_SPEC.md#dos-procesos-y-un-núcleo-independiente) y [el código, archivo por archivo](docs/TECH_SPEC.md#el-código-y-sus-razones).
+`tests/unit/test_architecture.py` comprueba que las dependencias apunten hacia `domain`. El porqué está en el Tech Spec: [la arquitectura](docs/TECH_SPEC.md#dos-procesos-y-un-núcleo-independiente) y [el código, archivo por archivo](docs/TECH_SPEC.md#6-el-código-y-sus-razones).
 
 ## Rendimiento
 
@@ -267,4 +269,4 @@ uv run python dev/load_test.py --rate 100 --seconds 30
 
 ## Límites
 
-Es una prueba de concepto: el SMS es simulado y no hay permisos ni cuotas por servicio. El Tech Spec detalla [qué haría falta en producción](docs/TECH_SPEC.md#límites-de-la-prueba-de-concepto).
+Es una prueba de concepto: el SMS es simulado y no hay permisos ni cuotas por servicio. El Tech Spec detalla [qué haría falta en producción](docs/TECH_SPEC.md#11-límites-de-la-prueba-de-concepto).

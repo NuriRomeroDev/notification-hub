@@ -18,7 +18,46 @@ Tres decisiones sostienen el diseño:
 
 **Supuestos:** quienes llaman son servicios internos, el pico es de unos 100 eventos por segundo y una demora de segundos es aceptable. El reto no da cifras de volumen; si el pico real es mucho mayor, cambia la decisión sobre la cola.
 
-## Arquitectura
+### Objetivos de calidad
+
+| Objetivo | Qué significa aquí | Cómo se comprueba |
+| --- | --- | --- |
+| Extensible | Agregar un canal o un evento no modifica el núcleo | `tests/extensibility/` |
+| Confiable | Lo aceptado no se pierde, y repetir una petición con su clave no la duplica | `tests/integration/` |
+| Rápido | Responder con un p95 menor a 50 ms a 100 peticiones por segundo | [Sección 8](#8-rendimiento) |
+| Seguro | Toda petición se autentica y los registros no llevan secretos ni datos personales | [Sección 7](#7-seguridad) |
+
+## Guía de lectura
+
+Las secciones 1 a 5 siguen el orden y los nombres de lo que pide el reto; las demás lo respaldan. Con poco tiempo, conviene leer el Resumen y las secciones 2 y 4.
+
+| Lo que pide el reto | Dónde está |
+| --- | --- |
+| Overview y arquitectura, con diagramas | [Sección 1](#1-overview-y-arquitectura): componentes y secuencia. El diagrama de estados está en la sección 5 |
+| Justificación de decisiones (trade-offs) | [Sección 2](#2-justificación-de-decisiones-trade-offs) |
+| Contrato de API y eventos | [Sección 3](#3-contrato-de-api-y-eventos) |
+| Estrategia de extensibilidad | [Sección 4](#4-estrategia-de-extensibilidad): Telegram y un evento nuevo |
+| Manejo de errores y resiliencia | [Sección 5](#5-manejo-de-errores-y-resiliencia): reintentos, límite de envío y DLQ |
+| Endpoint único operativo | `entrypoints/api.py` |
+| Ruteo por tipo de evento o canal | [Regla de ruteo](#regla-de-ruteo), en la sección 1, y `application/dispatcher.py` |
+| Al menos un notificador real o simulado | `channels/`: Slack y Email reales, SMS simulado |
+| Agregar `telegram` sin tocar el ruteo ni el controlador | `tests/extensibility/` lo agrega desde fuera |
+| Pruebas del flujo principal y la extensibilidad | `tests/`: 134 pruebas y 100 % de cobertura, con ramas incluidas |
+| README con Docker Compose | `README.md` y `compose.yaml` |
+
+Las secciones de respaldo son:
+
+- [6. El código y sus razones](#6-el-código-y-sus-razones)
+- [7. Seguridad](#7-seguridad)
+- [8. Rendimiento](#8-rendimiento)
+- [9. Casos de borde y pruebas](#9-casos-de-borde-y-pruebas)
+- [10. Plan de implementación](#10-plan-de-implementación)
+- [11. Límites de la prueba de concepto](#11-límites-de-la-prueba-de-concepto)
+- [12. Glosario](#12-glosario)
+
+La estructura se completó con [arc42](https://arc42.org/overview/), una plantilla abierta para documentar arquitecturas. No es una norma formal y aquí se adaptó: se conservaron los nombres del reto y se tomaron de ella los temas que faltaban. La [sección 13](#13-correspondencia-con-arc42) muestra la correspondencia.
+
+## 1. Overview y arquitectura
 
 La API y el worker son dos procesos que solo se comunican por la base de datos. Se despliegan y escalan por separado, y una caída del proveedor nunca bloquea la recepción.
 
@@ -75,26 +114,6 @@ El payload decide a dónde va cada notificación, en este orden:
 
 El despachador no contiene nombres de canales ni condiciones por evento, así que un canal o evento nuevo no lo modifica.
 
-### Estructura del código
-
-Las dependencias apuntan hacia adentro: `domain` no importa nada del proyecto, y ni `domain` ni `application` conocen FastAPI, MySQL o Slack. Una prueba automática revisa esos imports.
-
-```text
-notification_hub/
-  domain/          modelos, errores, interfaces y cálculo de esperas
-  application/     despachador, worker y procesador
-  channels/        un archivo por canal: slack, email, sms
-  events/          un archivo por evento: user_welcome, password_reset
-  infrastructure/  cola en MySQL, envío HTTP, configuración y registros
-  entrypoints/     API, worker y comando de la DLQ
-schema.sql
-tests/
-  unit/  integration/  extensibility/
-dev/               simulador de Slack, prueba de carga y creación de claves
-```
-
-Los objetos se conectan en un solo lugar, al arrancar cada proceso, sin contenedor de dependencias.
-
 ### Modelo de datos
 
 ```sql
@@ -143,7 +162,143 @@ En la misma transacción, breve, se marcan como `processing`; el envío ocurre d
 
 La clave de idempotencia es única por cliente, así que un servicio no puede chocar con la de otro. Los identificadores son UUIDv7. Crecen con el tiempo, y eso evita insertar en puntos dispersos de la clave primaria.
 
-## Contrato de API y eventos
+### Despliegue
+
+| Contenedor | Qué ejecuta | En producción |
+| --- | --- | --- |
+| `api` | Uvicorn con la API; es el único que recibe peticiones de otros servicios | Detrás de un gateway con HTTPS; se agregan réplicas según el tráfico |
+| `worker` | Un proceso, con un grupo de hilos por canal | Uno por canal mientras el ritmo se controle en cada proceso |
+| `mysql` | MySQL 8.4 con un volumen para los datos | Un servicio administrado, con respaldo |
+| `slack-mock` y `mailpit` | Simuladores de Slack y de correo | No se despliegan |
+
+La API y el worker comparten el mismo código y el mismo `Dockerfile`; solo cambia el comando de inicio. `compose.yaml` levanta los cinco contenedores en local.
+
+## 2. Justificación de decisiones (trade-offs)
+
+El diseño parte de prácticas publicadas y se queda con la solución más pequeña que las cumple. Las decisiones principales siguen la idea de los [ADR](https://adr.github.io), registros de decisiones de arquitectura: dan la razón, el costo y, cuando aplica, qué haría cambiarlas.
+
+| Práctica | Cómo se aplica aquí |
+| --- | --- |
+| [Guardar el mensaje en la misma transacción que los datos](https://microservices.io/patterns/data/transactional-outbox) | La petición y sus entregas se guardan juntas; el worker las envía después |
+| [Espera creciente con tope y variación al azar](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter) | 5 intentos, con ±20 % de variación |
+| [Reintentar en un solo punto](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter) | Solo reintenta el procesador; el cliente HTTP y los adaptadores no |
+| [Control de acceso y límites en cada endpoint](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html) | Clave por servicio, 64 KB por petición y errores sin detalles internos |
+
+### Qué es obligatorio y qué es elección
+
+| Decisión | De dónde sale | Qué pasaría sin ella |
+| --- | --- | --- |
+| Endpoint único, ruteo por evento o canal, canales desacoplados | Lo pide el reto | No se cumple el reto |
+| Guardar antes de responder `202` | Lo exige el diseño asíncrono | Un reinicio perdería notificaciones ya aceptadas |
+| Una entrega por canal, reintentos y DLQ | Los exige el diseño; el reto pide proponer el manejo de fallos | Un fallo de Slack repetiría el email o perdería el mensaje |
+| Idempotencia | La exige el diseño: quien llama reintentará tras un timeout | El usuario recibiría mensajes repetidos |
+| Clave por servicio | La exige el riesgo: el Hub envía en nombre de la empresa | Cualquiera en la red podría enviar mensajes |
+| Una base de datos transaccional | La exige guardar petición y entregas juntas | Habría eventos aceptados a medias |
+| MySQL en concreto | Elección | PostgreSQL cumpliría igual |
+| Python y FastAPI | Elección: el lenguaje es libre | PHP, Go o Java también servirían |
+| Email y SMS además de Slack | Elección: el reto pide un canal | La extensibilidad se vería menos |
+
+### Dos procesos y un núcleo independiente
+
+El reto pide un sistema extensible, desacoplado y mantenible. De ahí salen las dos separaciones de esta arquitectura: quien recibe no es quien envía, y la lógica del Hub no conoce las herramientas que usa. Se compararon estas alternativas:
+
+| Alternativa | Ventaja | Por qué no |
+| --- | --- | --- |
+| Una biblioteca compartida en cada servicio | No hay un servicio más que operar | Cada servicio seguiría manejando credenciales y fallos de los proveedores, lo que el reto quiere evitar |
+| Un solo proceso que recibe y envía | Un despliegue en lugar de dos | Un pico de envíos competiría con la recepción, y no podrían escalar por separado |
+| Un microservicio por canal | Aislamiento total entre canales | Un despliegue y un contrato más por canal, para adaptadores de menos de 100 líneas |
+| Toda la lógica en el controlador, sin capas | Menos archivos al empezar | Cada canal nuevo tocaría el controlador, y probar el ruteo exigiría base de datos y red |
+
+**Costo:** dos procesos que desplegar y algunas interfaces más que en un servicio simple. **Cuándo cambiar:** si un canal necesita escalar aparte, basta con iniciar un worker que solo tenga ese canal en `ENABLED_CHANNELS`; no hace falta otro servicio.
+
+### Envío asíncrono, no dentro de la petición
+
+Quien llama no debe esperar a Slack ni fallar porque Slack falla. **Costo:** el `202` no confirma la entrega, así que el resultado se consulta en los registros y no en la respuesta. Un envío síncrono sería más simple, pero sumaría la latencia de todos los proveedores y perdería mensajes si el proceso se cae.
+
+### MySQL como cola, no un broker
+
+El reto no pide MySQL. Lo que el diseño necesita es guardar de forma duradera, en una transacción, y que varios workers tomen trabajo sin repetirlo.
+
+| Opción | ¿Cumple? | Costo o límite |
+| --- | --- | --- |
+| Memoria | No: un reinicio pierde lo aceptado | Ninguno; sirve solo para pruebas |
+| SQLite | En parte: es duradero y transaccional | Un solo escritor a la vez, y API y worker tendrían que compartir disco |
+| **MySQL 8.4 (elegida)** | Sí | Un servicio que operar; menor capacidad que un broker |
+| PostgreSQL | Sí | El mismo. Añade índices parciales y avisos `LISTEN/NOTIFY` |
+| Redis | En parte: es rápido y tiene colas | La durabilidad depende de cómo se configure, y la idempotencia y el historial quedan en memoria |
+| RabbitMQ o SQS | Sí como cola, con DLQ incluida | Hace falta también una base para la idempotencia y un outbox para no perder eventos entre ambos |
+| Kafka | Sí para volumen muy alto | Los reintentos con espera por mensaje hay que construirlos |
+
+Entre MySQL y PostgreSQL no hay una ventaja técnica decisiva para este caso. Se elige MySQL porque forma parte del stack del equipo, y conviene operar lo que ya se conoce.
+
+Varios workers toman filas distintas sin bloquearse gracias a `FOR UPDATE SKIP LOCKED`, que [el manual de MySQL](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html) contempla para tablas que funcionan como cola. El mismo manual advierte que no es seguro con replicación basada en sentencias, así que la réplica debe usar formato por filas.
+
+El núcleo depende de una interfaz `DeliveryQueue`, así que pasar a un broker es escribir otro adaptador. **Cuándo cambiar:** si las entregas listas esperan más de lo aceptable aun después de agregar workers.
+
+### Una entrega por canal, no una por petición
+
+Cada canal tiene sus propios intentos, límites y estado. **Costo:** hay más filas y una petición puede terminar con resultados mixtos, por ejemplo email entregado y Slack en la DLQ. Con una sola tarea por petición, reintentar Slack repetiría el email.
+
+### Al menos una vez, no exactamente una vez
+
+Al recibir, la garantía es total mientras dura la clave: peticiones repetidas o simultáneas crean una sola notificación. Al enviar no puede serlo, porque MySQL y el proveedor no comparten una transacción. Preferimos un duplicado raro a un mensaje perdido.
+
+| Momento | Qué se garantiza | Cómo |
+| --- | --- | --- |
+| La misma petición llega varias veces, incluso a la vez | Una sola notificación durante 24 horas | Clave única en MySQL por cliente y `Idempotency-Key`; un bloqueo mutuo se repite solo |
+| MySQL guarda, pero la respuesta se pierde | Repetir con la misma clave devuelve lo ya guardado | La clave se guarda en la misma transacción que las entregas |
+| Varios workers a la vez | Cada entrega la toma uno solo | `SKIP LOCKED` y una reserva con identificador |
+| Falla un canal | Los demás no se repiten | Una entrega y un estado por canal |
+| MySQL falla justo después de enviar | No se repite si vuelve en unos 30 segundos | El worker insiste en guardar el resultado mientras conserva la reserva |
+| El worker cae después de enviar y antes de guardar | **Puede repetirse** esa entrega | La reserva vence y otro worker la envía |
+| El proveedor recibe el mensaje, pero su respuesta se pierde | **Puede repetirse** esa entrega | Desde el Hub parece un fallo de red y se reintenta |
+
+En los dos últimos casos el duplicado solo se evita con ayuda del proveedor. El webhook de Slack no ofrece una clave para reconocer repetidos. El email lleva un `Message-ID` fijo por entrega, que algunos buzones usan para descartarlos. Un canal cuyo proveedor acepte claves de idempotencia puede enviarle el `delivery_id`, que no cambia entre intentos.
+
+### JSON simple, no JSON:API
+
+[JSON:API](https://jsonapi.org/format/) modela recursos: exige `data` con un `type` y el tipo de contenido `application/vnd.api+json`. Aquí hay una sola operación, no hay recursos que consultar ni relacionar, y el ejemplo del reto usa JSON simple. Adoptarlo sumaría estructura sin usar sus ventajas: relaciones, paginación e inclusión de recursos. **Cuándo cambiar:** si el Hub llega a exponer consultas de notificaciones y entregas. En ese caso el despacho sería crear un recurso `notifications`.
+
+### Python, no otro lenguaje
+
+El lenguaje es libre. El Hub pasa casi todo el tiempo esperando a la red y a la base, así que la velocidad del lenguaje pesa poco. La seguridad depende más de validar, autenticar y cuidar secretos que del lenguaje.
+
+| Opción | A favor | En contra |
+| --- | --- | --- |
+| **Python (elegido)** | Pydantic valida y documenta el contrato con el mismo código. Un canal nuevo ocupa pocas líneas. | Los tipos solo se revisan con mypy, no al ejecutar. Cada proceso aprovecha cerca de un núcleo. |
+| PHP con Laravel | Colas, reintentos y trabajos fallidos ya incluidos; es parte del stack del equipo | El framework resolvería justo lo que el reto quiere ver diseñado |
+| Go | Concurrencia barata y un solo binario | Más código para validar y dar formato a cada canal |
+| Java con Spring | Tipado fuerte y ecosistema maduro | Más estructura y memoria para un servicio pequeño |
+
+**Lo que se pierde con Python** es capacidad por proceso. En la prueba de carga, un proceso de API sostiene 100 peticiones por segundo pero se satura a 300; tres procesos sí las sostienen. **Cuándo cambiar:** si el costo de esos procesos llega a importar, Go sería la primera opción.
+
+### FastAPI con código síncrono e hilos
+
+FastAPI valida con Pydantic y publica el contrato OpenAPI a partir de los mismos modelos. El worker usa un grupo de hilos por canal, porque casi todo su tiempo es espera de red. **Costo:** cada envío simultáneo ocupa un hilo. `asyncio` admite más envíos por proceso, pero obliga a que todo adaptador sea asíncrono, y una sola llamada bloqueante detendría a todos los canales. Celery ya trae reintentos, pero necesita un broker aparte, y volvería la doble escritura entre base y cola.
+
+### Patrones de diseño
+
+| Patrón | Dónde | Qué aporta | Qué cuesta |
+| --- | --- | --- | --- |
+| Strategy | Clase base `Channel` | El procesador envía sin saber por qué canal | Una indirección más |
+| Adapter | Cada canal | El formato del proveedor queda en un solo archivo | Un adaptador por proveedor |
+| Registry | Canales y eventos | Sustituye los `if` y `switch` por canal | Un nombre equivocado se detecta al ejecutar, no al compilar |
+| Puertos y adaptadores | Cola y almacenamiento | El núcleo se prueba sin base de datos | Más interfaces que en un CRUD simple |
+
+El registro es una lista explícita. Python permite [descubrir módulos automáticamente](https://packaging.python.org/guides/creating-and-discovering-plugins/), y eso ahorraría la línea de registro. Se descarta porque cualquier archivo en la carpeta se ejecutaría al arrancar, y porque con la lista el verificador de tipos comprueba que cada uno sea un canal.
+
+### Contenido común, no una plantilla por canal
+
+Cada evento produce un título y un cuerpo, y cada canal les da formato. Con plantillas por combinación, 10 eventos y 4 canales serían 40 plantillas; así son 10 eventos y 4 formatos. **Costo:** los mensajes muy ricos, como botones de Slack, necesitarán una variante opcional por canal.
+
+### Lo que se deja fuera a propósito
+
+- **Broker y Celery:** MySQL ya cubre la cola con el volumen supuesto.
+- **Herramienta de migraciones:** con un solo esquema inicial basta `schema.sql`. Se agrega con el primer cambio de tablas.
+- **Contenedor de dependencias:** hay dos procesos y pocos objetos; se conectan a mano.
+- **Cortacircuitos:** el máximo de intentos y el ritmo por canal ya acotan la carga. AWS advierte que [añade modos de funcionamiento difíciles de probar](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter).
+
+## 3. Contrato de API y eventos
 
 ### Petición
 
@@ -266,159 +421,7 @@ Es lo que la API guarda y el worker consume, una por canal. Lleva todo lo necesa
 }
 ```
 
-## Decisiones y trade-offs
-
-El diseño parte de prácticas publicadas y se queda con la solución más pequeña que las cumple.
-
-| Práctica | Cómo se aplica aquí |
-| --- | --- |
-| [Guardar el mensaje en la misma transacción que los datos](https://microservices.io/patterns/data/transactional-outbox) | La petición y sus entregas se guardan juntas; el worker las envía después |
-| [Espera creciente con tope y variación al azar](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter) | 5 intentos, con ±20 % de variación |
-| [Reintentar en un solo punto](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter) | Solo reintenta el procesador; el cliente HTTP y los adaptadores no |
-| [Control de acceso y límites en cada endpoint](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html) | Clave por servicio, 64 KB por petición y errores sin detalles internos |
-
-### Qué es obligatorio y qué es elección
-
-| Decisión | De dónde sale | Qué pasaría sin ella |
-| --- | --- | --- |
-| Endpoint único, ruteo por evento o canal, canales desacoplados | Lo pide el reto | No se cumple el reto |
-| Guardar antes de responder `202` | Lo exige el diseño asíncrono | Un reinicio perdería notificaciones ya aceptadas |
-| Una entrega por canal, reintentos y DLQ | Los exige el diseño; el reto pide proponer el manejo de fallos | Un fallo de Slack repetiría el email o perdería el mensaje |
-| Idempotencia | La exige el diseño: quien llama reintentará tras un timeout | El usuario recibiría mensajes repetidos |
-| Clave por servicio | La exige el riesgo: el Hub envía en nombre de la empresa | Cualquiera en la red podría enviar mensajes |
-| Una base de datos transaccional | La exige guardar petición y entregas juntas | Habría eventos aceptados a medias |
-| MySQL en concreto | Elección | PostgreSQL cumpliría igual |
-| Python y FastAPI | Elección: el reto no fija lenguaje | PHP, Go o Java también servirían |
-| Email y SMS además de Slack | Elección: el reto pide un canal | La extensibilidad se vería menos |
-
-### Dos procesos y un núcleo independiente
-
-El reto pide un sistema extensible, desacoplado y mantenible. De ahí salen las dos separaciones de esta arquitectura: quien recibe no es quien envía, y la lógica del Hub no conoce las herramientas que usa. Se compararon estas alternativas:
-
-| Alternativa | Ventaja | Por qué no |
-| --- | --- | --- |
-| Una biblioteca compartida en cada servicio | No hay un servicio más que operar | Cada servicio seguiría manejando credenciales y fallos de los proveedores, lo que el reto quiere evitar |
-| Un solo proceso que recibe y envía | Un despliegue en lugar de dos | Un pico de envíos competiría con la recepción, y no podrían escalar por separado |
-| Un microservicio por canal | Aislamiento total entre canales | Un despliegue y un contrato más por canal, para adaptadores de menos de 100 líneas |
-| Toda la lógica en el controlador, sin capas | Menos archivos al empezar | Cada canal nuevo tocaría el controlador, y probar el ruteo exigiría base de datos y red |
-
-**Costo:** dos procesos que desplegar y algunas interfaces más que en un servicio simple. **Cuándo cambiar:** si un canal necesita escalar aparte, basta con iniciar un worker que solo tenga ese canal en `ENABLED_CHANNELS`; no hace falta otro servicio.
-
-### Envío asíncrono, no dentro de la petición
-
-Quien llama no debe esperar a Slack ni fallar porque Slack falla. **Costo:** el `202` no confirma la entrega, así que el resultado se consulta en los registros y no en la respuesta. Un envío síncrono sería más simple, pero sumaría la latencia de todos los proveedores y perdería mensajes si el proceso se cae.
-
-### MySQL como cola, no un broker
-
-El reto no pide MySQL. Lo que el diseño necesita es guardar de forma duradera, en una transacción, y que varios workers tomen trabajo sin repetirlo.
-
-| Opción | ¿Cumple? | Costo o límite |
-| --- | --- | --- |
-| Memoria | No: un reinicio pierde lo aceptado | Ninguno; sirve solo para pruebas |
-| SQLite | En parte: es duradero y transaccional | Un solo escritor a la vez, y API y worker tendrían que compartir disco |
-| **MySQL 8.4 (elegida)** | Sí | Un servicio que operar; menor capacidad que un broker |
-| PostgreSQL | Sí | El mismo. Añade índices parciales y avisos `LISTEN/NOTIFY` |
-| Redis | En parte: es rápido y tiene colas | La durabilidad depende de cómo se configure, y la idempotencia y el historial quedan en memoria |
-| RabbitMQ o SQS | Sí como cola, con DLQ incluida | Hace falta también una base para la idempotencia y un outbox para no perder eventos entre ambos |
-| Kafka | Sí para volumen muy alto | Los reintentos con espera por mensaje hay que construirlos |
-
-Entre MySQL y PostgreSQL no hay una ventaja técnica decisiva para este caso. Se elige MySQL porque forma parte del stack del equipo, y conviene operar lo que ya se conoce.
-
-Varios workers toman filas distintas sin bloquearse gracias a `FOR UPDATE SKIP LOCKED`, que [el manual de MySQL](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html) contempla para tablas que funcionan como cola. El mismo manual advierte que no es seguro con replicación basada en sentencias, así que la réplica debe usar formato por filas.
-
-El núcleo depende de una interfaz `DeliveryQueue`, así que pasar a un broker es escribir otro adaptador. **Cuándo cambiar:** si las entregas listas esperan más de lo aceptable aun después de agregar workers.
-
-### Una entrega por canal, no una por petición
-
-Cada canal tiene sus propios intentos, límites y estado. **Costo:** hay más filas y una petición puede terminar con resultados mixtos, por ejemplo email entregado y Slack en la DLQ. Con una sola tarea por petición, reintentar Slack repetiría el email.
-
-### Al menos una vez, no exactamente una vez
-
-Al recibir, la garantía es total mientras dura la clave: peticiones repetidas o simultáneas crean una sola notificación. Al enviar no puede serlo, porque MySQL y el proveedor no comparten una transacción. Preferimos un duplicado raro a un mensaje perdido.
-
-| Momento | Qué se garantiza | Cómo |
-| --- | --- | --- |
-| La misma petición llega varias veces, incluso a la vez | Una sola notificación durante 24 horas | Clave única en MySQL por cliente y `Idempotency-Key`; un bloqueo mutuo se repite solo |
-| MySQL guarda, pero la respuesta se pierde | Repetir con la misma clave devuelve lo ya guardado | La clave se guarda en la misma transacción que las entregas |
-| Varios workers a la vez | Cada entrega la toma uno solo | `SKIP LOCKED` y una reserva con identificador |
-| Falla un canal | Los demás no se repiten | Una entrega y un estado por canal |
-| MySQL falla justo después de enviar | No se repite si vuelve en unos 30 segundos | El worker insiste en guardar el resultado mientras conserva la reserva |
-| El worker cae después de enviar y antes de guardar | **Puede repetirse** esa entrega | La reserva vence y otro worker la envía |
-| El proveedor recibe el mensaje, pero su respuesta se pierde | **Puede repetirse** esa entrega | Desde el Hub parece un fallo de red y se reintenta |
-
-En los dos últimos casos el duplicado solo se evita con ayuda del proveedor. El webhook de Slack no ofrece una clave para reconocer repetidos. El email lleva un `Message-ID` fijo por entrega, que algunos buzones usan para descartarlos. Un canal cuyo proveedor acepte claves de idempotencia puede enviarle el `delivery_id`, que no cambia entre intentos.
-
-### JSON simple, no JSON:API
-
-[JSON:API](https://jsonapi.org/format/) modela recursos: exige `data` con un `type` y el tipo de contenido `application/vnd.api+json`. Aquí hay una sola operación, no hay recursos que consultar ni relacionar, y el ejemplo del reto usa JSON simple. Adoptarlo sumaría estructura sin usar sus ventajas: relaciones, paginación e inclusión de recursos. **Cuándo cambiar:** si el Hub llega a exponer consultas de notificaciones y entregas. En ese caso el despacho sería crear un recurso `notifications`.
-
-### Python, no otro lenguaje
-
-El reto no fija lenguaje. El Hub pasa casi todo el tiempo esperando a la red y a la base, así que la velocidad del lenguaje pesa poco. La seguridad depende más de validar, autenticar y cuidar secretos que del lenguaje.
-
-| Opción | A favor | En contra |
-| --- | --- | --- |
-| **Python (elegido)** | Pydantic valida y documenta el contrato con el mismo código. Un canal nuevo ocupa pocas líneas. | Los tipos solo se revisan con mypy, no al ejecutar. Cada proceso aprovecha cerca de un núcleo. |
-| PHP con Laravel | Colas, reintentos y trabajos fallidos ya incluidos; es parte del stack del equipo | El framework resolvería justo lo que el reto quiere ver diseñado |
-| Go | Concurrencia barata y un solo binario | Más código para validar y dar formato a cada canal |
-| Java con Spring | Tipado fuerte y ecosistema maduro | Más estructura y memoria para un servicio pequeño |
-
-**Lo que se pierde con Python** es capacidad por proceso. En la prueba de carga, un proceso de API sostiene 100 peticiones por segundo pero se satura a 300; tres procesos sí las sostienen. **Cuándo cambiar:** si el costo de esos procesos llega a importar, Go sería la primera opción.
-
-### FastAPI con código síncrono e hilos
-
-FastAPI valida con Pydantic y publica el contrato OpenAPI a partir de los mismos modelos. El worker usa un grupo de hilos por canal, porque casi todo su tiempo es espera de red. **Costo:** cada envío simultáneo ocupa un hilo. `asyncio` admite más envíos por proceso, pero obliga a que todo adaptador sea asíncrono, y una sola llamada bloqueante detendría a todos los canales. Celery ya trae reintentos, pero necesita un broker aparte, y volvería la doble escritura entre base y cola.
-
-### Patrones de diseño
-
-| Patrón | Dónde | Qué aporta | Qué cuesta |
-| --- | --- | --- | --- |
-| Strategy | Clase base `Channel` | El procesador envía sin saber por qué canal | Una indirección más |
-| Adapter | Cada canal | El formato del proveedor queda en un solo archivo | Un adaptador por proveedor |
-| Registry | Canales y eventos | Sustituye los `if` y `switch` por canal | Un nombre equivocado se detecta al ejecutar, no al compilar |
-| Puertos y adaptadores | Cola y almacenamiento | El núcleo se prueba sin base de datos | Más interfaces que en un CRUD simple |
-
-El registro es una lista explícita. Python permite [descubrir módulos automáticamente](https://packaging.python.org/guides/creating-and-discovering-plugins/), y eso ahorraría la línea de registro. Se descarta porque cualquier archivo en la carpeta se ejecutaría al arrancar, y porque con la lista el verificador de tipos comprueba que cada uno sea un canal.
-
-### Contenido común, no una plantilla por canal
-
-Cada evento produce un título y un cuerpo, y cada canal les da formato. Con plantillas por combinación, 10 eventos y 4 canales serían 40 plantillas; así son 10 eventos y 4 formatos. **Costo:** los mensajes muy ricos, como botones de Slack, necesitarán una variante opcional por canal.
-
-### Lo que se deja fuera a propósito
-
-- **Broker y Celery:** MySQL ya cubre la cola con el volumen supuesto.
-- **Herramienta de migraciones:** con un solo esquema inicial basta `schema.sql`. Se agrega con el primer cambio de tablas.
-- **Contenedor de dependencias:** hay dos procesos y pocos objetos; se conectan a mano.
-- **Cortacircuitos:** el máximo de intentos y el ritmo por canal ya acotan la carga. AWS advierte que [añade modos de funcionamiento difíciles de probar](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter).
-
-## El código y sus razones
-
-Cada archivo tiene un solo motivo para cambiar. Esta es la ruta de una petición, en orden:
-
-| Archivo | Qué hace | Por qué está separado |
-| --- | --- | --- |
-| `entrypoints/api.py` | Autentica, valida la forma y traduce los errores a HTTP | El núcleo no conoce la API: lanza errores propios y una tabla les asigna su código HTTP |
-| `application/dispatcher.py` | Elige canales, valida los datos y crea las entregas | Recibe los registros al construirse. Por eso una prueba agrega Telegram sin modificarlo |
-| `infrastructure/mysql_queue.py` | Guarda, reserva y actualiza entregas | Todo el SQL queda en un archivo; cambiar de cola es reemplazarlo |
-| `application/worker.py` | Decide cuántas entregas tomar y las reparte en hilos | El ritmo y la concurrencia no se mezclan con el resultado de cada envío |
-| `application/processor.py` | Envía una entrega y decide si termina, se reintenta o va a la DLQ | Es el único lugar que reintenta, y se prueba sin base de datos, hilos ni red |
-| `channels/` | Da formato, envía y clasifica el fallo | Todo lo de un proveedor vive en un archivo, incluida su configuración |
-| `events/` | Declara datos, texto, canales y vigencia | Un evento nuevo no toca ningún canal |
-
-### Decisiones de implementación
-
-| Decisión | Por qué | Qué cuesta |
-| --- | --- | --- |
-| SQL explícito, no un ORM | La cola depende de la sentencia exacta: `SKIP LOCKED` y actualizar solo si la reserva sigue siendo propia | Las filas se convierten a mano |
-| Canales como clases y eventos como datos | Un canal tiene configuración y comportamiento; un evento solo declara | Son dos formas distintas de extender |
-| Los datos que exige un canal se declaran en la clase | La API los valida sin crear el canal, así que no lee sus credenciales | Las clases deben respetar esa convención; mypy y la prueba de extensibilidad la cubren |
-| El texto se genera al recibir, no al enviar | Un dato inválido se informa en la respuesta, y el worker no conoce los eventos | Corregir un texto no cambia lo que ya está en la cola |
-| Pydantic en los bordes, `dataclass` inmutables dentro | Los datos externos se validan una vez, al entrar | Hay dos tipos de modelo |
-| Dos excepciones, `TransientError` y `PermanentError` | El canal sabe qué significa cada fallo; el procesador sabe qué hacer con él | Cada adaptador debe clasificar los suyos |
-| El identificador de reserva va en cada actualización | Un worker que se retrasó no pisa el resultado de otro | Una columna más |
-| Insistir en guardar después de enviar | Una caída breve de MySQL no provoca un envío repetido | Ocupa un hilo unos 30 segundos si MySQL no vuelve |
-
-## Extensibilidad
+## 4. Estrategia de extensibilidad
 
 El núcleo solo conoce dos piezas. Un canal sabe **cómo** enviar; un evento sabe **qué** decir y por dónde va por defecto. Son estas:
 
@@ -512,7 +515,7 @@ El evento funciona con todos los canales existentes, sin tocar ninguno.
 
 Una prueba registra un canal ficticio `telegram` desde el propio test, le envía un evento por el endpoint y verifica la entrega. Si algún día agregar un canal exige tocar el núcleo, esa prueba falla.
 
-## Errores y resiliencia
+## 5. Manejo de errores y resiliencia
 
 Cada adaptador clasifica el fallo como temporal o permanente, y el procesador decide qué hacer. Solo se reintenta lo que puede mejorar con el tiempo.
 
@@ -558,7 +561,56 @@ Cada evento define cuánto tiempo tiene sentido enviarlo. Un código de acceso q
 
 Los registros son JSON e incluyen `notification_id`, `delivery_id`, canal, intento y duración. No incluyen destinatarios ni contenido, porque son datos personales. Conviene alertar por la antigüedad de la entrega pendiente más vieja y por el crecimiento de la DLQ en cada canal.
 
-## Seguridad
+## 6. El código y sus razones
+
+### Estructura del código
+
+Las dependencias apuntan hacia adentro: `domain` no importa nada del proyecto, y ni `domain` ni `application` conocen FastAPI, MySQL o Slack. Una prueba automática revisa esos imports.
+
+```text
+notification_hub/
+  domain/          modelos, errores, interfaces y cálculo de esperas
+  application/     despachador, worker y procesador
+  channels/        un archivo por canal: slack, email, sms
+  events/          un archivo por evento: user_welcome, password_reset
+  infrastructure/  cola en MySQL, envío HTTP, configuración y registros
+  entrypoints/     API, worker y comando de la DLQ
+schema.sql
+tests/
+  unit/  integration/  extensibility/
+dev/               simulador de Slack, prueba de carga y creación de claves
+```
+
+Los objetos se conectan en un solo lugar, al arrancar cada proceso, sin contenedor de dependencias.
+
+### Recorrido de una petición
+
+Cada archivo tiene un solo motivo para cambiar. Esta es la ruta de una petición, en orden:
+
+| Archivo | Qué hace | Por qué está separado |
+| --- | --- | --- |
+| `entrypoints/api.py` | Autentica, valida la forma y traduce los errores a HTTP | El núcleo no conoce la API: lanza errores propios y una tabla les asigna su código HTTP |
+| `application/dispatcher.py` | Elige canales, valida los datos y crea las entregas | Recibe los registros al construirse. Por eso una prueba agrega Telegram sin modificarlo |
+| `infrastructure/mysql_queue.py` | Guarda, reserva y actualiza entregas | Todo el SQL queda en un archivo; cambiar de cola es reemplazarlo |
+| `application/worker.py` | Decide cuántas entregas tomar y las reparte en hilos | El ritmo y la concurrencia no se mezclan con el resultado de cada envío |
+| `application/processor.py` | Envía una entrega y decide si termina, se reintenta o va a la DLQ | Es el único lugar que reintenta, y se prueba sin base de datos, hilos ni red |
+| `channels/` | Da formato, envía y clasifica el fallo | Todo lo de un proveedor vive en un archivo, incluida su configuración |
+| `events/` | Declara datos, texto, canales y vigencia | Un evento nuevo no toca ningún canal |
+
+### Decisiones de implementación
+
+| Decisión | Por qué | Qué cuesta |
+| --- | --- | --- |
+| SQL explícito, no un ORM | La cola depende de la sentencia exacta: `SKIP LOCKED` y actualizar solo si la reserva sigue siendo propia | Las filas se convierten a mano |
+| Canales como clases y eventos como datos | Un canal tiene configuración y comportamiento; un evento solo declara | Son dos formas distintas de extender |
+| Los datos que exige un canal se declaran en la clase | La API los valida sin crear el canal, así que no lee sus credenciales | Las clases deben respetar esa convención; mypy y la prueba de extensibilidad la cubren |
+| El texto se genera al recibir, no al enviar | Un dato inválido se informa en la respuesta, y el worker no conoce los eventos | Corregir un texto no cambia lo que ya está en la cola |
+| Pydantic en los bordes, `dataclass` inmutables dentro | Los datos externos se validan una vez, al entrar | Hay dos tipos de modelo |
+| Dos excepciones, `TransientError` y `PermanentError` | El canal sabe qué significa cada fallo; el procesador sabe qué hacer con él | Cada adaptador debe clasificar los suyos |
+| El identificador de reserva va en cada actualización | Un worker que se retrasó no pisa el resultado de otro | Una columna más |
+| Insistir en guardar después de enviar | Una caída breve de MySQL no provoca un envío repetido | Ocupa un hilo unos 30 segundos si MySQL no vuelve |
+
+## 7. Seguridad
 
 El Hub puede enviar mensajes en nombre de la empresa y cada SMS cuesta dinero, así que toda petición se autentica. Los riesgos siguen la lista [OWASP API Security Top 10 de 2023](https://owasp.org/www-project-api-security/).
 
@@ -574,7 +626,7 @@ El Hub puede enviar mensajes en nombre de la empresa y cada SMS cuesta dinero, a
 
 HTTPS termina en el proxy o gateway que está delante del servicio.
 
-## Rendimiento
+## 8. Rendimiento
 
 La meta es responder el `202` con un p95 menor a 50 ms a 100 peticiones por segundo. En la prueba de carga el p95 fue de 10.5 ms, con un solo proceso de API y sin errores en 3,000 peticiones.
 
@@ -593,7 +645,7 @@ Estas cifras son de recepción. El envío va al ritmo que permite cada proveedor
 - **Conexiones:** las de MySQL y las HTTP hacia proveedores se reutilizan.
 - **Escala:** se agregan procesos de API o de worker sin coordinación entre ellos, salvo el ritmo por canal descrito en los límites.
 
-## Casos de borde y pruebas
+## 9. Casos de borde y pruebas
 
 | Caso | Comportamiento esperado |
 | --- | --- |
@@ -618,7 +670,7 @@ Estas cifras son de recepción. El envío va al ritmo que permite cada proveedor
 
 La cobertura exigida es 100 %, con ramas incluidas y sin líneas excluidas. La ejecución de pruebas falla si baja de ahí.
 
-## Plan de implementación
+## 10. Plan de implementación
 
 Cada etapa termina con sus pruebas en verde antes de empezar la siguiente.
 
@@ -632,7 +684,7 @@ Cada etapa termina con sus pruebas en verde antes de empezar la siguiente.
 
 Docker Compose incluye MySQL, un receptor que imita el webhook de Slack y un buzón SMTP local. Se puede probar sin cuentas externas.
 
-## Límites de la prueba de concepto
+## 11. Límites de la prueba de concepto
 
 | Límite | Qué haría falta en producción |
 | --- | --- |
@@ -642,23 +694,39 @@ Docker Compose incluye MySQL, un receptor que imita el webhook de Slack y un buz
 | SMS simulado | Un adaptador con el proveedor elegido |
 | Las tablas crecen sin límite | Borrado periódico de entregas antiguas, que además contienen datos personales |
 
-## Cumplimiento del reto
+## 12. Glosario
 
-| Lo que pide el reto | Dónde se cumple |
+| Término | Significado |
 | --- | --- |
-| Overview, arquitectura y diagramas | Resumen y Arquitectura: componentes y secuencia. Errores y resiliencia: estados |
-| Justificación de decisiones | Decisiones y trade-offs. El código y sus razones |
-| Contrato de API y eventos | Contrato de API y eventos |
-| Estrategia de extensibilidad | Extensibilidad: Telegram y un evento nuevo |
-| Manejo de errores y resiliencia | Errores y resiliencia: reintentos, límite de envío y DLQ |
-| Endpoint único operativo | `entrypoints/api.py` |
-| Al menos un notificador real o simulado | `channels/`: Slack y Email reales, SMS simulado |
-| Pruebas del flujo principal y la extensibilidad | `tests/`: 134 pruebas y 100 % de cobertura, con ramas incluidas |
-| README con Docker Compose | `README.md` y `compose.yaml` |
-| Ruteo por tipo de evento o canal | Regla de ruteo; `application/dispatcher.py` |
-| Agregar `telegram` sin tocar el ruteo ni el controlador | `tests/extensibility/` lo agrega desde fuera |
+| Evento | Lo que ocurrió y se quiere avisar, por ejemplo `USER_WELCOME` |
+| Canal | Medio de envío: Slack, email o SMS |
+| Notificación | Una petición aceptada, con una entrega por canal |
+| Entrega | Un mensaje para un canal, con sus propios intentos y estado |
+| Reserva | Tiempo durante el que un worker tiene una entrega solo para él |
+| Vigencia | Plazo en el que todavía tiene sentido enviar un evento |
+| DLQ | Entregas que ya no se intentan y esperan revisión (*dead letter queue*) |
+| Idempotencia | Repetir la misma petición produce el mismo resultado, sin duplicados |
 
-## Fuentes
+## 13. Correspondencia con arc42
+
+| Sección de arc42 | Dónde está aquí |
+| --- | --- |
+| 1. Introducción y objetivos | Resumen |
+| 2. Restricciones | Supuestos, en el Resumen |
+| 3. Contexto y alcance | Alcance, en el Resumen; servicios y proveedores, en el primer diagrama de la sección 1 |
+| 4. Estrategia de solución | Las tres decisiones del Resumen |
+| 5. Vista de bloques | Secciones 1 y 6 |
+| 6. Vista de ejecución | Diagrama de secuencia de la sección 1 y diagrama de estados de la sección 5 |
+| 7. Vista de despliegue | Despliegue, en la sección 1 |
+| 8. Conceptos transversales | Secciones 5 y 7, y patrones de diseño en la sección 2 |
+| 9. Decisiones de arquitectura | Sección 2 |
+| 10. Requisitos de calidad | Objetivos de calidad, en el Resumen, y secciones 8 y 9 |
+| 11. Riesgos y deuda técnica | Sección 11 |
+| 12. Glosario | Sección 12 |
+
+El contrato de la API, la guía de extensibilidad y el plan de implementación no tienen una sección propia en arc42. Están aparte porque los pide el reto o porque ayudan a evaluarlo.
+
+## 14. Fuentes
 
 - [Límites de la API de Slack](https://docs.slack.dev/apis/web-api/rate-limits)
 - [MySQL 8.4: lecturas con bloqueo y SKIP LOCKED](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html)
@@ -671,3 +739,5 @@ Docker Compose incluye MySQL, un receptor que imita el webhook de Slack y un buz
 - [RFC 9457: Problem Details for HTTP APIs](https://datatracker.ietf.org/doc/html/rfc9457)
 - [Especificación JSON:API 1.1](https://jsonapi.org/format/)
 - [Borrador 08 del IETF: cabecera Idempotency-Key](https://www.ietf.org/archive/id/draft-ietf-httpapi-idempotency-key-header-08.html)
+- [arc42: plantilla para documentar arquitecturas](https://arc42.org/overview/)
+- [ADR: registros de decisiones de arquitectura](https://adr.github.io)
