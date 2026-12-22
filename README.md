@@ -250,7 +250,7 @@ schema.sql         tablas
 compose.yaml       servicios para ejecutar en local
 ```
 
-`tests/unit/test_architecture.py` comprueba que las dependencias apunten hacia `domain`.
+`tests/unit/test_architecture.py` comprueba que las dependencias apunten hacia `domain`. El porqué está en el Tech Spec: [la arquitectura](docs/TECH_SPEC.md#dos-procesos-y-un-núcleo-independiente) y [el código, archivo por archivo](docs/TECH_SPEC.md#el-código-y-sus-razones).
 
 ## Rendimiento
 
