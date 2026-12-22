@@ -1,0 +1,73 @@
+x-app: &app
+  build: { context: ., target: app }
+  env_file:
+    - .env.example  # valores de desarrollo
+    - { path: .env, required: false }  # si existe, tiene prioridad
+  environment:
+    DATABASE_URL: mysql+pymysql://hub:${MYSQL_PASSWORD:-hub-local}@mysql/hub
+  depends_on:
+    mysql: { condition: service_healthy }
+  restart: unless-stopped
+
+services:
+  api:
+    <<: *app
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+
+  worker:
+    <<: *app
+    command: python -m notification_hub.entrypoints.worker
+    stop_grace_period: 90s  # deja terminar los envíos en curso
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: hub
+      MYSQL_USER: hub
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-hub-local}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      # Por TCP: durante la inicialización MySQL solo atiende por socket.
+      test: mysqladmin ping -h 127.0.0.1 -u hub -p$$MYSQL_PASSWORD --silent
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  slack-mock:
+    image: python:3.14-slim
+    command: python -u /slack_mock.py
+    volumes: ["./dev/slack_mock.py:/slack_mock.py:ro"]
+    init: true
+
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports: ["127.0.0.1:8025:8025"]
+
+  tests:
+    profiles: [tests]
+    build: { context: ., target: tests }
+    environment:
+      TEST_DATABASE_URL: mysql+pymysql://hub:hub@mysql-tests/hub
+    depends_on:
+      mysql-tests: { condition: service_healthy }
+
+  mysql-tests:
+    profiles: [tests]
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: hub
+      MYSQL_USER: hub
+      MYSQL_PASSWORD: hub
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    tmpfs: /var/lib/mysql
+    healthcheck:
+      test: mysqladmin ping -h 127.0.0.1 -u hub -phub --silent
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+volumes:
+  mysql-data:

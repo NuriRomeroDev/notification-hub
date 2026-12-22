@@ -1,0 +1,60 @@
+[project]
+name = "notification-hub"
+version = "1.0.0"
+description = "Punto único para enviar notificaciones por Slack, email, SMS y otros canales"
+requires-python = ">=3.14"
+dependencies = [
+    "cryptography>=46",      # PyMySQL la necesita para caching_sha2_password
+    "fastapi>=0.115",
+    "httpx>=0.28",
+    "pydantic[email]>=2.12",
+    "pydantic-settings>=2.12",
+    "pymysql>=1.1",
+    "sqlalchemy>=2.0",
+    "uvicorn>=0.38",
+]
+
+[dependency-groups]
+dev = [
+    "aiosmtpd>=1.4.6",
+    "mypy>=1.18",
+    "pytest>=9",
+    "pytest-cov>=7",
+    "ruff>=0.14",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]  # el texto está en español
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S"]
+"dev/**" = ["S"]
+
+[tool.mypy]
+strict = true
+packages = ["notification_hub"]
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.coverage.run]
+branch = true
+source = ["notification_hub"]
+patch = ["subprocess"]  # mide también la API y el worker como procesos reales
+sigterm = true
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true
+skip_covered = true
